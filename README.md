@@ -13,20 +13,21 @@ MovieShark is a **Spring Boot-based RESTful API** for a movie ticket booking app
 - **Movie Management** - Add and retrieve movies with genres
 - **Theater Management** - Theater setup with pre-configured seats (REGULAR + RECLINER)
 - **Show Management** - Schedule shows with automatic seat instance generation
-- **Ticket Booking** - Real-time seat availability and booking with amount calculation
+- **Ticket Booking** - Checks seat availability and calculates the booking amount; concurrent booking safety is not guaranteed by the current implementation
 - **Reviews** - Users can add and retrieve movie reviews with ratings
 - **Search & Filter** - Case-insensitive search for shows by city, movie, and theater
 
 ### 🔒 Security
 - **Password Encryption** - BCrypt password encoder for secure storage
-- **Stateless Authentication** - JWT-ready architecture
-- **CSRF Protection Disabled** - For stateless REST API
-- **Role-based Access** - USER and ADMIN roles
+- **Stateless request handling** - The current security filter chain permits all requests; JWT authentication and role-based authorization are not implemented
+- **Password Hashing** - BCrypt is used when registering users
+- **Security follow-up** - Review signup role assignment and user response fields before production; current user resources may expose the stored password hash
 
 ### 🔄 Integrations
 - **Kafka Messaging** - Asynchronous notification system for ticket bookings
-- **Email Notifications** - Integration with mail service for booking confirmations
-- **Database Transactions** - Proper transactional management with @Transactional
+- **Email Notifications** - Kafka consumer attempts booking email notifications; delivery depends on runtime mail configuration
+- **SMS Notifications** - Current implementation logs an SMS notification rather than sending one
+- **Transactions** - Show creation is transactional; ticket booking currently has no `@Transactional` boundary
 
 ### 📊 Error Handling
 - **Global Exception Handler** - Centralized error handling with clean JSON responses
@@ -50,22 +51,79 @@ JSON:           Jackson 2.x
 
 ### Layered Architecture
 ```
-┌─────────────────────────────────────┐
-│         Controllers (REST API)      │
-│  (UserController, MovieController...)│
-├─────────────────────────────────────┤
-│    Service Layer (Business Logic)   │
-│  (UserService, TicketService...)    │
-├─────────────────────────────────────┤
-│      Repository Layer (JPA)         │
-│  (UserRepository, TicketRepository...)
-├─────────────────────────────────────┤
-│   Domain/Entity Layer (JPA Entities)│
-│   (User, Movie, Ticket, Show...)    │
-├─────────────────────────────────────┤
-│    MySQL Database (Persistence)     │
-└─────────────────────────────────────┘
+┌──────────────────────────────┐
+│ REST Client                  │
+│ (frontend, Postman, etc.)    │
+└──────────────┬───────────────┘
+               │ HTTP request / response
+               ▼
+┌──────────────────────────────┐
+│ Spring Security Filter Chain │
+│ Stateless; permits all       │
+│ all incoming requests       │
+└──────────────┬───────────────┘
+               ▼
+┌──────────────────────────────┐
+│ REST Controller Layer        │
+│ User, Movie, Theater, Show,  │
+│ Ticket, Review controllers   │
+└──────────────┬───────────────┘
+               │ delegates feature operations
+               ▼
+┌──────────────────────────────┐
+│ Service Layer                │
+│ Business logic and mapping   │
+│ resource/entity conversion   │
+└──────────────┬───────────────┘
+               │ repository calls
+               ▼
+┌──────────────────────────────┐
+│ Spring Data JPA Repositories │
+└──────────────┬───────────────┘
+               │ JPA operations
+               ▼
+┌──────────────────────────────┐
+│ Hibernate ORM                │
+│ Maps JPA entities to tables  │
+└──────────────┬───────────────┘
+               │ SQL
+               ▼
+┌──────────────────────────────┐
+│ MySQL Database               │
+└──────────────────────────────┘
+
+API request/response models: resource DTOs are used at the controller/service boundary.
+Persistence models: domain entities are mapped by JPA/Hibernate; they are not a separate
+request-processing layer between repositories and the database.
+
+TICKET BOOKING NOTIFICATION FLOW
+┌─────────────────┐  booking event   ┌─────────────────┐
+│ TicketService   │─────────────────▶│ Kafka topic     │
+│ saves ticket,   │                  │ TICKET_BOOKED   │
+│ then publishes  │                  └────────┬────────┘
+└─────────────────┘                           │ consumed by
+                                              ▼
+                                   ┌─────────────────────┐
+                                   │ NotificationConsumer│
+                                   └──────────┬──────────┘
+                                              ▼
+                                   ┌─────────────────────┐
+                                   │ NotificationService │
+                                   └──────────┬──────────┘
+                                    ┌─────────┴──────────┐
+                                    ▼                    ▼
+                          ┌────────────────┐   ┌──────────────────┐
+                          │ Email via SMTP │   │ SMS: log only    │
+                          │ (config needed)│   │ no SMS provider  │
+                          └────────────────┘   └──────────────────┘
 ```
+
+### Main request flows
+
+1. **Standard API request:** A REST client sends an HTTP request through the stateless Spring Security filter chain to a controller. The current filter chain permits all requests; it does not authenticate users or enforce roles.
+2. **Business and persistence flow:** Controllers use resource DTOs for API data and delegate to services. Services perform feature logic and call Spring Data JPA repositories. Hibernate maps domain entities to MySQL tables; entities are persistence models, not a separate layer after repositories.
+3. **Show creation:** `ShowService` loads the referenced movie and theater, creates the show, and creates per-show seat instances from the theater's seat blueprint. This operation is transactional.
+4. **Ticket booking and notifications:** `TicketService` checks requested seats, marks them booked, calculates the amount, and saves the ticket. It then attempts to publish a booking event to Kafka; `NotificationConsumer` passes the event to `NotificationService`. Email delivery depends on runtime SMTP configuration, while SMS currently only logs a message. The booking operation itself is not annotated `@Transactional` and has no explicit seat lock.
 
 ---
 
@@ -130,7 +188,7 @@ movieshark/
 
 ---
 
-## 🚀 API Endpoints (16 Total)
+## 🚀 API Endpoints (13 Total)
 
 ### 1. USER ENDPOINTS
 | Method | Endpoint | Purpose |
@@ -175,12 +233,12 @@ movieshark/
 
 ### 1. **Database Design**
 - **MySQL 8.0.33** with Hibernate 6.2.6
-- **Composite Relationships:**
-  - Theater has many Shows (1:N)
+- **Entity Relationships:**
+   - Theater has many Shows (1:N)
   - Show has many ShowSeats & Tickets (1:N)
   - Theater has many TheaterSeats (pre-configured blueprint)
   - User has many Tickets (1:N)
-  - Movie has many Shows & Reviews (1:N)
+   - Movie has many Shows & Reviews (1:N)
 
 ### 2. **Temporal Type Handling**
 ```java
@@ -216,7 +274,7 @@ user.setPassword(passwordEncoder.encode(user.getPassword()));
 ```java
 // Show Creation automatically generates ShowSeat instances
 // Each show has independent seat availability
-// Seats are marked as "booked" when ticket is created
+// Seats are marked as "booked" during ticket booking
 // New shows don't affect previously booked seats
 ```
 
@@ -232,9 +290,9 @@ public class GlobalExceptionHandler {
 
 ### 6. **Kafka Integration**
 ```java
-// Asynchronous notification on ticket booking
-// Decouples booking service from notification service
-// Scalable for high-throughput scenarios
+// TicketService attempts to publish a booking event to Kafka
+// NotificationConsumer handles the event and calls NotificationService
+// Kafka send errors are caught/logged; notification delivery depends on configuration
 ```
 
 ### 7. **Custom SQL Queries with LOWER()**
@@ -253,20 +311,19 @@ public class GlobalExceptionHandler {
    - Different hash for same password (due to salt)
    - Industry standard security
 
-2. **Stateless REST API**
-   - No session management
-   - JWT-ready architecture
-   - Horizontal scalability
+2. **Current API access configuration**
+   - Session management is stateless
+   - The filter chain currently permits all requests
+   - JWT authentication and role-based authorization are not implemented
 
 3. **Transaction Management**
-   - `@Transactional` on booking operations
-   - Ensures data consistency
-   - Rollback on failures
+   - Show creation uses `@Transactional`
+   - Ticket booking has no `@Transactional` boundary or explicit seat lock
+   - Concurrent requests may therefore race when booking the same seat
 
 4. **Input Validation**
-   - Jakarta validation annotations
-   - @NotNull, @NotBlank, @Min checks
-   - Request body validation
+   - Some resource DTOs declare Jakarta validation constraints
+   - Controllers do not consistently trigger DTO validation with `@Valid`; do not assume all constraints run
 
 5. **Error Handling**
    - No stack traces exposed to client
@@ -292,7 +349,7 @@ review_table (id, movie_id, movie_review, rating)
 ### Important Relationships
 - **Theater → TheaterSeats** (Blueprint)
 - **Show → ShowSeats** (Instance per show - independent)
-- **Ticket → ShowSeats** (Many seats per ticket)
+- **Ticket → ShowSeats** (A ticket can reference multiple show seats)
 - **User → Tickets** (Booking history)
 
 ---
@@ -330,45 +387,43 @@ mvn spring-boot:run
 
 
 ### Advanced Features
-- ✅ **Real-time Seat Management** - Concurrent seat booking with transactional integrity
-- ✅ **Kafka Integration** - Event-driven architecture for notifications
-- ✅ **Composite Relationships** - Complex entity relationships (1:N, N:M)
-- ✅ **Custom SQL Queries** - Optimization with native queries
+- ✅ **Seat Management** - Per-show seat instances and availability checks (concurrent booking protection is a known gap)
+- ✅ **Kafka Integration** - Booking events are published for notification processing
+- ✅ **Entity Relationships** - JPA relationships across users, tickets, shows, movies, and theaters
+- ✅ **Custom SQL Queries** - Native queries support case-insensitive show search
 - ✅ **Temporal Type Handling** - Hibernate 6 LocalDateTime mapping
 
 ### Security Implementation
 - ✅ **BCrypt Encryption** - Industry-standard password hashing
-- ✅ **Spring Security 6.x** - Lambda DSL configuration
-- ✅ **Stateless REST** - JWT-ready architecture
-- ✅ **Input Validation** - Request-level constraints
+- ✅ **Spring Security 6.x** - Stateless filter-chain configuration
+- ⚠️ **Authentication/authorization** - Current filter chain permits all requests; JWT and role enforcement are not implemented
+- ⚠️ **Input Validation** - DTO constraints exist but are not consistently activated by controllers
 
 ### Database Optimization
-- ✅ **Transaction Management** - @Transactional for consistency
+- ✅ **Transaction Management** - Show creation uses `@Transactional`; ticket booking currently does not
 - ✅ **Case-insensitive Search** - LOWER() SQL function
-- ✅ **Index Optimization** - Primary/Foreign key indexing
-- ✅ **Cascade Operations** - Automatic related entity handling
+- **Seat pricing** - Current show creation assigns the same rate (100) to every generated seat, regardless of seat type
 
 ### Problem-Solving Demonstrated
 - ✅ Fixed Hibernate 6 temporal type compatibility (java.sql.Date → LocalDateTime)
 - ✅ Resolved Jackson LocalDateTime serialization issues
-- ✅ Implemented proper exception handling with clean error responses
+- ✅ Added centralized exception handling for supported exception types
 - ✅ Fixed SQL alias duplication in native queries
-- ✅ Handled password encryption in response DTOs
-- ✅ Managed concurrent seat booking with pessimistic locking
+- ✅ Encoded user passwords with BCrypt during signup
+- ⚠️ Concurrent seat booking still needs transaction/locking protection
 
 ---
 
 ## 📈 Scalability Considerations
 
 1. **Horizontal Scaling**
-   - Stateless REST API
+   - Stateless request handling is a useful starting point, but authentication is not implemented
    - Database connection pooling (HikariCP)
-   - Kafka for decoupled services
+   - Kafka separates notification processing from the HTTP request path
 
 2. **Performance Optimization**
    - Native SQL queries for complex joins
-   - Index on frequently queried columns
-   - Transaction isolation levels
+   - Evaluate indexes and transaction isolation based on measured query and booking workloads
 
 3. **Future Enhancements**
    - JWT token-based authentication
@@ -428,29 +483,4 @@ server.port=8082
 
 ---
 
-## 👨‍💻 Author & Contact
-
-**Project:** MovieShark - Movie Ticket Booking System  
-**Purpose:** Real-time project for interviews & portfolio showcase  
-**Date Created:** January 2026  
-**Java Version:** 17.0.2  
-**Spring Boot Version:** 3.1.2
-
----
-
-## 📚 Learning Outcomes
-
-This project demonstrates proficiency in:
-- ✅ Spring Boot 3.x with latest conventions
-- ✅ Spring Security 6.x (Lambda DSL)
-- ✅ JPA & Hibernate with complex relationships
-- ✅ RESTful API design with proper HTTP semantics
-- ✅ Database design with MySQL
-- ✅ Message queue integration (Kafka)
-- ✅ Exception handling & logging
-- ✅ Transaction management & ACID properties
-- ✅ Real-world problem solving
-- ✅ Clean code & architectural patterns
-
----
 
